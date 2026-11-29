@@ -7,6 +7,7 @@ import threading
 import time
 from typing import Callable, Optional
 
+import network_errors
 import state
 
 USERNAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,19}$")
@@ -70,16 +71,56 @@ def is_local_tcp_port_available(port: int) -> bool:
 def is_username_taken(username: str) -> bool:
     target = username.strip().lower()
     peers = state.get_peers_snapshot()
-    return any(peer_name.lower() == target for peer_name in peers)
+    return any(peer_username.lower() == target for peer_username in peers)
 
 
 def find_same_machine_port_conflict(port: int) -> Optional[str]:
     local_ips = get_local_ips()
     peers = state.get_peers_snapshot()
-    for peer_name, info in peers.items():
+    for peer_username, info in peers.items():
         if info["ip"] in local_ips and info["port"] == port:
-            return peer_name
+            return peer_username
     return None
+
+
+def resolve_peer_endpoint(target: str) -> tuple[str, str, int]:
+    """
+    Resolves `/chat <username|number>` using the exact order of `state.get_peers_snapshot()`
+    and returns `(peer_username, ip, tcp_port)`.
+    Raises ValueError with a clear message if invalid, self-chat, or offline.
+    """
+    cleaned = target.strip()
+    if not cleaned:
+        raise ValueError("Usage: /chat <username|number>")
+
+    peers = state.get_peers_snapshot()
+    peer_items = list(peers.items())
+
+    # Case 1: Number (including negative numbers like -1 or 0)
+    if cleaned.lstrip("-").isdigit():
+        idx = int(cleaned)
+        if not peer_items:
+            raise ValueError("No other users online right now. Run /list to check.")
+        if 1 <= idx <= len(peer_items):
+            peer_username, info = peer_items[idx - 1]
+            return peer_username, info["ip"], int(info["port"])
+        raise ValueError(
+            f"Invalid peer number '{cleaned}'. Choose a number between 1 and {len(peer_items)} (run /list)."
+        )
+
+    # Case 2: Username (case-insensitive)
+    target_lower = cleaned.lower()
+    with state.state_lock:
+        my_username = state.my_username.lower()
+
+    if my_username and target_lower == my_username:
+        raise ValueError("You cannot start a chat with yourself.")
+
+    for peer_username, info in peer_items:
+        if peer_username.lower() == target_lower:
+            return peer_username, info["ip"], int(info["port"])
+
+    raise ValueError(f"User '{cleaned}' is offline or not found. Run /list to see online users.")
 
 
 class UDPDiscovery:
@@ -90,15 +131,18 @@ class UDPDiscovery:
         broadcast_interval: float = 3.0,
         timeout: float = 10.0,
         on_notify: Optional[Callable[[str], None]] = None,
+        on_peer_offline: Optional[Callable[[str], None]] = None,
     ) -> None:
         self._udp_port = validate_port(udp_port)
         self._broadcast_ip = validate_broadcast_ip(broadcast_ip)
         self._broadcast_interval = broadcast_interval
         self._timeout = timeout
         self._on_notify = on_notify
+        self._on_peer_offline = on_peer_offline
 
         self._local_ips = get_local_ips()
         self._warned_collisions: set[tuple[str, int]] = set()
+        self._network_down_warned = False
 
         self._send_sock: Optional[socket.socket] = None
         self._recv_sock: Optional[socket.socket] = None
@@ -181,7 +225,7 @@ class UDPDiscovery:
         try:
             while state.running:
                 with state.state_lock:
-                    username = state.my_name
+                    username = state.my_username
                     tcp_port = state.my_tcp_port
                     status = state.my_status
 
@@ -189,8 +233,20 @@ class UDPDiscovery:
                     payload = f"HELLO|{username}|{tcp_port}|{status}".encode("utf-8")
                     try:
                         self._send_sock.sendto(payload, (self._broadcast_ip, self._udp_port))
-                    except OSError:
-                        pass
+                        if self._network_down_warned:
+                            self._network_down_warned = False
+                            self._local_ips = get_local_ips()
+                            self._notify("[*] Network connection restored. Resuming peer discovery.")
+                    except OSError as exc:
+                        if not self._network_down_warned:
+                            self._network_down_warned = True
+                            if network_errors.is_local_network_down_error(exc):
+                                self._notify(
+                                    "[!] Network connection lost (Wi-Fi/LAN disconnected). "
+                                    "Waiting to reconnect..."
+                                )
+                            else:
+                                self._notify(f"[!] UDP broadcast error: {exc}")
 
                 self._sleep_interruptible(self._broadcast_interval)
         finally:
@@ -246,7 +302,7 @@ class UDPDiscovery:
             return
 
         with state.state_lock:
-            my_username = state.my_name.lower()
+            my_username = state.my_username.lower()
             my_port = state.my_tcp_port
 
         if my_username and peer_username == my_username:
@@ -264,13 +320,23 @@ class UDPDiscovery:
 
         if is_new:
             self._notify(f"[*] {peer_username} is online ({sender_ip}:{peer_port})")
-        elif previous is not None and previous["status"] != peer_status:
-            self._notify(f"[*] {peer_username} is now {peer_status}")
+        elif previous is not None:
+            # If the peer restarted with a different IP or TCP port, drop stale TCP socket
+            if previous["ip"] != sender_ip or int(previous["port"]) != peer_port:
+                if self._on_peer_offline is not None:
+                    self._on_peer_offline(peer_username)
+                self._notify(
+                    f"[*] {peer_username} reconnected at new address ({sender_ip}:{peer_port})"
+                )
+            elif previous["status"] != peer_status:
+                self._notify(f"[*] {peer_username} is now {peer_status}")
 
     def _sweep_timeouts(self) -> None:
         removed_peers = state.remove_timed_out_peers(self._timeout)
         for peer_username in removed_peers:
             self._notify(f"[*] {peer_username} is offline")
+            if self._on_peer_offline is not None:
+                self._on_peer_offline(peer_username)
 
 
 _default_discovery: Optional[UDPDiscovery] = None
@@ -282,6 +348,7 @@ def start_listener(
     broadcast_interval: float = 3.0,
     timeout: float = 10.0,
     on_notify: Optional[Callable[[str], None]] = None,
+    on_peer_offline: Optional[Callable[[str], None]] = None,
 ) -> threading.Thread:
     global _default_discovery
     if _default_discovery is None:
@@ -291,6 +358,7 @@ def start_listener(
             broadcast_interval=broadcast_interval,
             timeout=timeout,
             on_notify=on_notify,
+            on_peer_offline=on_peer_offline,
         )
     return _default_discovery.start_listener()
 
@@ -331,7 +399,8 @@ def main() -> None:
         print(f"[!] {exc}")
         sys.exit(1)
 
-    state.my_name = ""
+    state.running = True
+    state.my_username = ""
     state.my_tcp_port = port
 
     print("[*] Scanning LAN for active peers (3.5s)...")
@@ -346,7 +415,6 @@ def main() -> None:
 
         if is_username_taken(username):
             print(f"[!] Username '{username}' is already taken on the network. Please restart with another --username.")
-            stop_discovery()
             sys.exit(1)
 
         conflict_peer = find_same_machine_port_conflict(port)
@@ -355,16 +423,15 @@ def main() -> None:
                 f"[!] TCP port {port} is already used by '{conflict_peer}' on this machine. "
                 f"Please restart with another --port."
             )
-            stop_discovery()
             sys.exit(1)
 
         with state.state_lock:
-            state.my_name = username
+            state.my_username = username
 
         start_broadcaster()
 
         with state.screen_lock:
-            print(f"[*] Discovery running as '{state.my_name}' (TCP port {state.my_tcp_port})")
+            print(f"[*] Discovery running as '{state.my_username}' (TCP port {state.my_tcp_port})")
 
         while state.running:
             command = input("> ").strip()
@@ -379,8 +446,8 @@ def main() -> None:
                     if not peers:
                         print("[*] No other users online right now.")
                     else:
-                        for idx, (name, info) in enumerate(peers.items(), start=1):
-                            print(f"  {idx}. {name:<10} ({info['ip']}:{info['port']})  {info['status']}")
+                        for idx, (peer_username, info) in enumerate(peers.items(), start=1):
+                            print(f"  {idx}. {peer_username:<20} ({info['ip']}:{info['port']})  {info['status']}")
             elif cmd == "/status":
                 if len(parts) != 2 or parts[1].lower() not in ("online", "away"):
                     with state.screen_lock:
