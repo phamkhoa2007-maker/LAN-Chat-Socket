@@ -1,3 +1,4 @@
+import os
 import socket
 import threading
 from typing import Optional
@@ -6,11 +7,33 @@ import state
 import ui_and_file
 
 MAX_HEADER_FIELD_BYTES = 4096
+MAX_MSG_BYTES = 10 * 1024 * 1024
 CONNECT_TIMEOUT = 5.0
+FILE_TRANSFER_TIMEOUT = 30.0
 
 _server_sock: Optional[socket.socket] = None
 _acceptor_thread: Optional[threading.Thread] = None
 _server_guard = threading.Lock()
+_open_sockets: set[socket.socket] = set()
+_sockets_lock = threading.Lock()
+
+
+def _register_socket(sock: socket.socket) -> None:
+    """Tracks an active TCP socket so `/quit` can close all chat and file sockets cleanly."""
+    with _sockets_lock:
+        _open_sockets.add(sock)
+
+
+def close_socket(sock: Optional[socket.socket]) -> None:
+    """Unregisters and closes a TCP socket safely."""
+    if sock is None:
+        return
+    with _sockets_lock:
+        _open_sockets.discard(sock)
+    try:
+        sock.close()
+    except OSError:
+        pass
 
 
 # ==========================================
@@ -88,7 +111,11 @@ def start_tcp_server(port: int) -> threading.Thread:
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if os.name == "nt":
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("", port))
             sock.listen(16)
             sock.settimeout(1.0)
@@ -120,6 +147,7 @@ def _accept_loop() -> None:
             break
 
         conn.settimeout(None)
+        _register_socket(conn)
         worker = threading.Thread(
             target=_receiver_loop,
             args=(conn, addr, None),
@@ -155,12 +183,20 @@ def _receiver_loop(
                 with state.state_lock:
                     state.active_connections[peer_name] = sock
 
+            elif frame_type == "FILE_IDENT":
+                claimed_name = _recv_field(sock)
+                if not claimed_name:
+                    break
+                peer_name = claimed_name.strip().lower()
+
             elif frame_type == "MSG":
                 length_str = _recv_field(sock)
                 if length_str is None:
                     break
                 try:
                     byte_len = int(length_str)
+                    if byte_len < 0 or byte_len > MAX_MSG_BYTES:
+                        raise ValueError("Out of bounds MSG length")
                 except ValueError:
                     ui_and_file.print_system_notice(
                         f"Malformed MSG frame length from {peer_name or addr[0]}.", "WARN"
@@ -219,10 +255,7 @@ def _receiver_loop(
                     state.current_partner = None
                     was_active_partner = True
 
-        try:
-            sock.close()
-        except OSError:
-            pass
+        close_socket(sock)
 
         if state.running and peer_name and removed_from_active:
             if was_active_partner:
@@ -236,6 +269,43 @@ def _receiver_loop(
 # ==========================================
 # 3. OUTGOING CONNECTIONS & MESSAGE SENDING
 # ==========================================
+def evict_peer_connection(peer_name: str) -> None:
+    """Closes and removes a cached chat socket when a peer re-announces a new endpoint."""
+    with state.state_lock:
+        old_sock = state.active_connections.pop(peer_name, None)
+    if old_sock is not None:
+        close_socket(old_sock)
+
+
+def get_peer_endpoint(peer_name: str) -> Optional[tuple[str, int]]:
+    """Returns `(ip, port)` for an online peer, or a still-connected peer."""
+    peer_info = state.get_peers_snapshot().get(peer_name)
+    if peer_info is not None:
+        return str(peer_info["ip"]), int(peer_info["port"])
+    with state.state_lock:
+        if peer_name in state.active_connections:
+            return state.known_peer_endpoints.get(peer_name)
+    return None
+
+
+def open_file_connection(peer_ip: str, peer_port: int) -> socket.socket:
+    """
+    Opens a dedicated TCP socket for one file transfer and sends `FILE_IDENT|<name>|`
+    so the receiver identifies the sender without overwriting the active chat socket.
+    """
+    sock = socket.create_connection((peer_ip, peer_port), timeout=CONNECT_TIMEOUT)
+    sock.settimeout(FILE_TRANSFER_TIMEOUT)
+    _register_socket(sock)
+    try:
+        if state.my_name:
+            ident_frame = f"FILE_IDENT|{state.my_name}|".encode("utf-8")
+            _send_raw_frame(sock, ident_frame)
+    except OSError:
+        close_socket(sock)
+        raise
+    return sock
+
+
 def connect_to_peer(peer_name: str) -> Optional[socket.socket]:
     """
     Returns an existing active TCP socket for `peer_name`, or opens a new TCP
@@ -260,17 +330,22 @@ def connect_to_peer(peer_name: str) -> Optional[socket.socket]:
     try:
         sock = socket.create_connection((peer_ip, peer_port), timeout=CONNECT_TIMEOUT)
         sock.settimeout(None)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
     except OSError as exc:
         ui_and_file.print_system_notice(
             f"Could not connect to {peer_name} ({peer_ip}:{peer_port}): {exc}", "ERROR"
         )
         return None
 
+    _register_socket(sock)
     try:
         ident_frame = f"IDENT|{state.my_name}|".encode("utf-8")
         _send_raw_frame(sock, ident_frame)
     except OSError as exc:
-        sock.close()
+        close_socket(sock)
         ui_and_file.print_system_notice(
             f"Handshake failed with {peer_name}: {exc}", "ERROR"
         )
@@ -289,8 +364,21 @@ def connect_to_peer(peer_name: str) -> Optional[socket.socket]:
     return sock
 
 
+def _drop_broken_chat_socket(peer_name: str, sock: socket.socket, reset_partner: bool) -> None:
+    """Removes a failed chat socket and optionally resets `current_partner`."""
+    with state.state_lock:
+        if state.active_connections.get(peer_name) is sock:
+            del state.active_connections[peer_name]
+        if reset_partner and state.current_partner == peer_name:
+            state.current_partner = None
+    close_socket(sock)
+
+
 def send_chat_message(peer_name: str, text: str) -> bool:
-    """Sends a framed MSG| packet to `peer_name` over TCP."""
+    """Sends a framed MSG| packet to `peer_name` over TCP, retrying once on stale socket."""
+    with state.state_lock:
+        was_cached = peer_name in state.active_connections
+
     sock = connect_to_peer(peer_name)
     if sock is None:
         return False
@@ -300,18 +388,21 @@ def send_chat_message(peer_name: str, text: str) -> bool:
         _send_raw_frame(sock, frame)
         return True
     except OSError as exc:
+        if was_cached and peer_name in state.get_peers_snapshot():
+            _drop_broken_chat_socket(peer_name, sock, reset_partner=False)
+            retry_sock = connect_to_peer(peer_name)
+            if retry_sock is not None:
+                try:
+                    _send_raw_frame(retry_sock, frame)
+                    return True
+                except OSError as retry_exc:
+                    exc = retry_exc
+                    sock = retry_sock
+
         ui_and_file.print_system_notice(
             f"Failed to send message to {peer_name} ({exc}).", "ERROR"
         )
-        with state.state_lock:
-            if state.active_connections.get(peer_name) is sock:
-                del state.active_connections[peer_name]
-            if state.current_partner == peer_name:
-                state.current_partner = None
-        try:
-            sock.close()
-        except OSError:
-            pass
+        _drop_broken_chat_socket(peer_name, sock, reset_partner=True)
         return False
 
 
@@ -339,6 +430,17 @@ def stop_tcp() -> None:
             _send_raw_frame(sock, b"BYE|")
         except OSError:
             pass
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        close_socket(sock)
+
+    with _sockets_lock:
+        remaining_sockets = list(_open_sockets)
+        _open_sockets.clear()
+
+    for sock in remaining_sockets:
         try:
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:

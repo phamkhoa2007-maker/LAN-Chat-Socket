@@ -1,1 +1,1 @@
-prompt_toolkit
+# No third-party packages required (uses Python 3 standard library)

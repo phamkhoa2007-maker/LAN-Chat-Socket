@@ -14,11 +14,11 @@ A decentralized, command-line Peer-to-Peer (P2P) instant messaging and file-shar
   * Stores messages from background peers in per-user chat histories and displays unread message notifications without interrupting the active conversation.
 
 * **Non-Blocking File Transfer (TCP):**
-  * Streams files in `4096-byte` chunks on a dedicated background thread (`FILE|<filename>|<size_in_bytes>|<raw_bytes>`) so chatting remains responsive during transfers.
-  * Displays transfer progress percentages (`20%` – `100%`), saves received files into `downloads/`, and automatically deletes incomplete files if the connection drops mid-transfer.
+  * Opens a dedicated TCP connection per transfer (`FILE_IDENT|<username>|` followed by `FILE|<filename>|<size_in_bytes>|<raw_bytes>`) and streams files in `4096-byte` chunks on a background `FileSender` thread so bidirectional chatting remains completely unblocked during transfers.
+  * Displays transfer progress percentages (`20%` – `100%`), writes incoming data to a temporary `.part` file inside `downloads/` before atomic rename, and automatically deletes incomplete `.part` files if the connection drops mid-transfer.
 
 * **Responsive Anti-Garble Console UI:**
-  * Uses `prompt_toolkit` (`patch_stdout`) and thread locks (`screen_lock`, `state_lock`) so incoming messages and system notices never break the line currently being typed.
+  * Uses Python standard-library raw character input (`msvcrt.getwch()` on Windows / `termios` + `select` on POSIX) with ANSI cursor redrawing and thread locks (`screen_lock`, `state_lock`) so incoming messages and system notices never break the line currently being typed.
 
 * **Error Handling & Stability:**
   * Gracefully handles peer disconnections, crashes, offline connection attempts, missing files, interrupted transfers, and invalid commands.
@@ -32,7 +32,7 @@ LAN-Chat-Socket/
 ├── udp_discovery.py    # UDP Broadcaster (3s), UDP Listener (port 9999, 10s timeout)
 ├── tcp_transport.py    # TCP Acceptor, per-connection Receiver threads, and stream framing
 ├── ui_and_file.py      # Anti-garble Console UI, unread routing, and chunked file transfer
-├── requirements.txt    # Python dependencies (prompt_toolkit)
+├── requirements.txt    # Dependency list (Python 3 standard library only)
 ├── downloads/          # Auto-created folder for received files
 └── README.md           # Project documentation (install, run, test, troubleshoot)
 ```
@@ -41,12 +41,12 @@ LAN-Chat-Socket/
 
 | Thread | Waits For | Responsibility |
 | :--- | :--- | :--- |
-| **Main Thread** | Keyboard input | Reads commands and chat messages via `PromptSession` |
+| **Main Thread** | Keyboard input | Reads commands and chat messages via raw terminal input + ANSI redraw |
 | **UDP Broadcaster** | Timer (3 s) | Broadcasts `HELLO` presence packets to the LAN |
 | **UDP Listener** | UDP packets (port 9999) | Updates online peer list and removes timed-out peers (10 s) |
 | **TCP Acceptor** | Incoming TCP connections | Accepts new peer sockets and spawns a Receiver thread |
-| **TCP Receiver (one per connection)** | That connection's socket | Parses `IDENT|`, `MSG|`, `FILE|`, and `BYE|` frames |
-| **File Sender (one per transfer)** | — | Streams file chunks without blocking active chat |
+| **TCP Receiver (one per connection)** | That connection's socket | Parses `IDENT|`, `FILE_IDENT|`, `MSG|`, `FILE|`, and `BYE|` frames |
+| **File Sender (one per transfer)** | — | Opens a dedicated TCP file connection and streams chunks without blocking active chat |
 
 ## 3. Application-Layer Protocol
 
@@ -59,6 +59,7 @@ LAN-Chat-Socket/
 * **TCP Stream Framing:**
   ```text
   IDENT|<username>|
+  FILE_IDENT|<username>|
   MSG|<utf8_byte_length>|<utf8_text>
   FILE|<filename>|<size_in_bytes>|<raw_file_bytes>
   BYE|

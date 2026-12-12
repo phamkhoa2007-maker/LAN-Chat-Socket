@@ -22,6 +22,9 @@ current_partner = None
 # Active TCP sockets mapped by peer name: { "Minh": <socket_object> }
 active_connections = {}
 
+# Last known (ip, port) per peer name so file transfers and reconnects work reliably
+known_peer_endpoints = {}
+
 # Chat logs per peer: { "Minh": ["[Minh] Hi", "[Khoa] Hello"] }
 chat_history = {}
 
@@ -44,12 +47,14 @@ def update_peer(name, ip, tcp_port, status):
     """
     with state_lock:
         is_new = name not in online_peers
+        port_int = int(tcp_port)
         online_peers[name] = {
             "ip": ip,
-            "port": int(tcp_port),
+            "port": port_int,
             "status": status,
             "last_seen": time.time(),
         }
+        known_peer_endpoints[name] = (ip, port_int)
         return is_new
 
 def remove_timed_out_peers(timeout=10.0):

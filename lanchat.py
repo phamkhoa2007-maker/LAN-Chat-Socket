@@ -46,6 +46,10 @@ def resolve_peer_target(target: str) -> Optional[str]:
         return None
 
     target_lower = target.lower()
+    if state.my_name and target_lower == state.my_name.lower():
+        ui_and_file.print_system_notice("You cannot open a chat with yourself.", "WARN")
+        return None
+
     for name in peer_names:
         if name.lower() == target_lower:
             return name
@@ -71,6 +75,7 @@ def handle_status(parts: list[str]) -> None:
     new_status = parts[1].lower()
     with state.state_lock:
         state.my_status = new_status
+    udp_discovery.broadcast_now()
     ui_and_file.print_system_notice(f"Status changed to: {new_status}")
 
 
@@ -121,18 +126,32 @@ def handle_send(raw_input: str) -> None:
 
     # Strip surrounding quotes in case the path was pasted or dragged into terminal
     filepath = parts[1].strip().strip('"').strip("'")
-
-    sock = tcp_transport.connect_to_peer(partner)
-    if sock is None:
+    valid_path = ui_and_file.validate_send_filepath(filepath)
+    if valid_path is None:
         return
 
-    ui_and_file.start_file_send_thread(sock, filepath, partner_name=partner)
+    endpoint = tcp_transport.get_peer_endpoint(partner)
+    if endpoint is None:
+        ui_and_file.print_system_notice(
+            f"User '{partner}' is offline or not found. Run /list to see online peers.",
+            "WARN",
+        )
+        return
+
+    ui_and_file.start_file_transfer(
+        valid_path,
+        partner_name=partner,
+        open_conn_fn=lambda ep=endpoint: tcp_transport.open_file_connection(ep[0], ep[1]),
+        close_conn_fn=tcp_transport.close_socket,
+    )
 
 
 def handle_user_input(user_input: str) -> None:
     """Dispatches console commands and plain chat messages."""
     if user_input.startswith("/"):
         parts = user_input.split()
+        if not parts:
+            return
         cmd = parts[0].lower()
 
         if cmd == "/help":
@@ -207,12 +226,15 @@ def main() -> None:
         udp_discovery.start_listener(
             broadcast_ip=bcast_ip,
             on_notify=ui_and_file.safe_print,
+            on_endpoint_change=tcp_transport.evict_peer_connection,
         )
     except RuntimeError as exc:
         print(f"[!] {exc}")
         sys.exit(1)
 
     try:
+        # Claim local TCP port immediately so simultaneous startups cannot collide on Windows
+        tcp_transport.start_tcp_server(port)
         time.sleep(DISCOVERY_SCAN_SECONDS)
 
         if udp_discovery.is_username_taken(username):
@@ -233,13 +255,12 @@ def main() -> None:
         with state.state_lock:
             state.my_name = username
 
-        # Start TCP server BEFORE broadcasting HELLO so peers can connect immediately
-        tcp_transport.start_tcp_server(port)
         udp_discovery.start_broadcaster()
 
         ui_and_file.print_system_notice(
             f"Welcome {state.my_name}! Listening on TCP port {state.my_tcp_port}"
         )
+        ui_and_file.print_system_notice("Broadcasting presence on UDP port 9999")
         ui_and_file.print_system_notice("Type /help to see available commands.")
 
         ui_and_file.run_console_loop(handle_user_input)

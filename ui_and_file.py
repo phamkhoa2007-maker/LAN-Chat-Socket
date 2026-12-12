@@ -1,10 +1,12 @@
 import os
+import re
 import shutil
 import socket
 import sys
 import threading
 import time
-from typing import Optional
+import weakref
+from typing import Callable, Optional
 
 import state
 
@@ -18,19 +20,48 @@ else:
 
 CHUNK_SIZE = 4096
 DOWNLOAD_DIR = "downloads"
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
 
-# Per-socket lock so file chunks and chat frames never interleave on the same TCP stream
-_socket_send_locks = {}
+# Per-socket lock so frames never interleave on the same TCP stream; weakref drops closed sockets automatically
+_socket_send_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _locks_guard = threading.Lock()
 
 
 def _get_socket_lock(sock: socket.socket) -> threading.Lock:
     """Returns a dedicated send lock for a given TCP socket."""
     with _locks_guard:
-        sock_id = id(sock)
-        if sock_id not in _socket_send_locks:
-            _socket_send_locks[sock_id] = threading.Lock()
-        return _socket_send_locks[sock_id]
+        lock = _socket_send_locks.get(sock)
+        if lock is None:
+            lock = threading.Lock()
+            _socket_send_locks[sock] = lock
+        return lock
+
+
+def _format_size(num_bytes: int) -> str:
+    """Formats a byte count into a human-readable size string."""
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+
+def _sanitize_filename(filename: str) -> str:
+    """Sanitizes an incoming or outgoing filename safely across Windows and POSIX."""
+    raw_name = filename.replace("\\", "/").split("/")[-1]
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_name).strip(" .")
+    if not cleaned or cleaned in (".", ".."):
+        return "received_file.bin"
+    stem, ext = os.path.splitext(cleaned)
+    if stem.upper() in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{stem}{ext}"
+    return cleaned
 
 
 # ==========================================
@@ -207,14 +238,21 @@ def log_outgoing_message(recipient: str, message: str) -> None:
 def open_chat_view(partner: str) -> None:
     """Switches active chat partner, resets unread counter, and replays chat history."""
     with state.state_lock:
+        prev_unread = state.unread_counts.get(partner, 0)
+        peer_info = state.online_peers.get(partner)
         state.current_partner = partner
         state.unread_counts[partner] = 0
         history_snapshot = list(state.chat_history.get(partner, []))
 
+    endpoint_str = ""
+    if peer_info is not None:
+        endpoint_str = f" ({peer_info['ip']}:{peer_info['port']})"
+    unread_str = f" — {prev_unread} unread" if prev_unread > 0 else ""
+
     lines = [
         "",
         "-" * 54,
-        f"[*] Chatting with {partner} (type /leave to return to lobby)",
+        f"[*] Chatting with {partner}{endpoint_str}{unread_str} (type /leave to return to lobby)",
         "-" * 54,
     ]
     if not history_snapshot:
@@ -229,45 +267,133 @@ def open_chat_view(partner: str) -> None:
 # ==========================================
 # 3. TCP FILE TRANSFER (SEND & RECEIVE)
 # ==========================================
-def _file_sender_worker(sock: socket.socket, filepath: str, partner_name: str) -> None:
-    """Background thread worker that streams FILE|<filename>|<size>|<raw_bytes>."""
-    filename = os.path.basename(filepath)
+def validate_send_filepath(filepath: str) -> Optional[str]:
+    """Validates and normalizes a local file path before launching a send thread."""
+    expanded = os.path.expanduser(filepath)
+    if not os.path.exists(expanded):
+        print_system_notice(f"File not found: '{filepath}'", "ERROR")
+        return None
+    if os.path.isdir(expanded):
+        print_system_notice(f"'{filepath}' is a directory, not a file.", "ERROR")
+        return None
+    if not os.path.isfile(expanded) or not os.access(expanded, os.R_OK):
+        print_system_notice(f"Cannot read file: '{filepath}'", "ERROR")
+        return None
     try:
-        file_size = os.path.getsize(filepath)
-    except OSError as e:
-        print_system_notice(f"Cannot access file '{filepath}': {e}", "ERROR")
-        return
+        os.path.getsize(expanded)
+    except OSError as exc:
+        print_system_notice(f"Cannot access file '{filepath}': {exc}", "ERROR")
+        return None
+    return expanded
 
-    header = f"FILE|{filename}|{file_size}|".encode("utf-8")
+
+def _stream_file_over_socket(sock: socket.socket, filepath: str, partner_name: str) -> None:
+    """Streams FILE|<safe_name>|<size>|<raw_bytes> over `sock` and logs completion."""
+    safe_name = _sanitize_filename(os.path.basename(filepath))
+    file_size = os.path.getsize(filepath)
+    size_label = _format_size(file_size)
+    header = f"FILE|{safe_name}|{file_size}|".encode("utf-8")
     send_lock = _get_socket_lock(sock)
 
-    print_system_notice(f"Sending '{filename}' ({file_size} bytes) to {partner_name}...")
+    print_system_notice(f"Sending '{safe_name}' ({size_label}) to {partner_name}...")
 
+    with send_lock:
+        sock.sendall(header)
+        sent_bytes = 0
+        last_milestone = 0
+
+        with open(filepath, "rb") as f:
+            while True:
+                if not state.running:
+                    raise ConnectionError("Application shutting down")
+                chunk = f.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                sock.sendall(chunk)
+                sent_bytes += len(chunk)
+
+                if file_size > 0:
+                    percent = int((sent_bytes / file_size) * 100)
+                    if percent >= last_milestone + 20 and percent < 100:
+                        last_milestone = (percent // 20) * 20
+                        print_system_notice(f"Sending '{safe_name}': {last_milestone}%")
+
+    if sent_bytes != file_size:
+        raise OSError("Local file size changed during transfer")
+
+    with state.state_lock:
+        state.chat_history.setdefault(partner_name, []).append(
+            f"[*] Sent file '{safe_name}' ({size_label})"
+        )
+    print_system_notice(f"Sending '{safe_name}': 100% Done!")
+
+
+def _file_transfer_worker(
+    filepath: str,
+    partner_name: str,
+    open_conn_fn: Callable[[], socket.socket],
+    close_conn_fn: Optional[Callable[[socket.socket], None]],
+) -> None:
+    """Opens a dedicated TCP file connection, streams the file, and closes cleanly."""
+    safe_name = _sanitize_filename(os.path.basename(filepath))
+    sock: Optional[socket.socket] = None
     try:
-        with send_lock:
-            sock.sendall(header)
-            sent_bytes = 0
-            last_milestone = 0
+        sock = open_conn_fn()
+        _stream_file_over_socket(sock, filepath, partner_name)
+        try:
+            sock.shutdown(socket.SHUT_WR)
+            sock.settimeout(2.0)
+            sock.recv(1)
+        except OSError:
+            pass
+    except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+        print_system_notice(
+            f"File transfer failed for '{safe_name}' ({exc})", "ERROR"
+        )
+    finally:
+        if sock is not None:
+            if close_conn_fn is not None:
+                close_conn_fn(sock)
+            else:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
-            with open(filepath, "rb") as f:
-                while True:
-                    chunk = f.read(CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    sock.sendall(chunk)
-                    sent_bytes += len(chunk)
 
-                    if file_size > 0:
-                        percent = int((sent_bytes / file_size) * 100)
-                        if percent >= last_milestone + 20 and percent < 100:
-                            last_milestone = (percent // 20) * 20
-                            print_system_notice(f"Sending '{filename}': {last_milestone}%")
+def start_file_transfer(
+    filepath: str,
+    partner_name: str,
+    open_conn_fn: Callable[[], socket.socket],
+    close_conn_fn: Optional[Callable[[socket.socket], None]] = None,
+) -> bool:
+    """
+    Validates `filepath` and spawns a dedicated File Sender Thread with its own TCP
+    connection so bidirectional chat stays completely unblocked during transfer.
+    """
+    valid_path = validate_send_filepath(filepath)
+    if valid_path is None:
+        return False
 
-        print_system_notice(f"Sending '{filename}': 100% Done!")
+    safe_name = _sanitize_filename(os.path.basename(valid_path))
+    t = threading.Thread(
+        target=_file_transfer_worker,
+        args=(valid_path, partner_name, open_conn_fn, close_conn_fn),
+        name=f"FileSender-{safe_name}",
+        daemon=True,
+    )
+    t.start()
+    return True
 
+
+def _file_sender_worker(sock: socket.socket, filepath: str, partner_name: str) -> None:
+    """Background thread worker that streams FILE|<filename>|<size>|<raw_bytes> on a provided socket."""
+    safe_name = _sanitize_filename(os.path.basename(filepath))
+    try:
+        _stream_file_over_socket(sock, filepath, partner_name)
     except (BrokenPipeError, ConnectionResetError, OSError) as e:
         print_system_notice(
-            f"File transfer failed for '{filename}' (connection lost: {e})", "ERROR"
+            f"File transfer failed for '{safe_name}' (connection lost: {e})", "ERROR"
         )
 
 
@@ -276,23 +402,34 @@ def start_file_send_thread(
 ) -> bool:
     """
     Validates file existence and spawns a background File Sender Thread
-    so chat remains responsive during transfer.
+    using an existing socket (kept for compatibility; prefer `start_file_transfer`).
     """
     if sock is None:
         print_system_notice("No active TCP connection to send file.", "WARN")
         return False
 
-    if not os.path.isfile(filepath):
-        print_system_notice(f"File not found: '{filepath}'", "ERROR")
+    valid_path = validate_send_filepath(filepath)
+    if valid_path is None:
         return False
 
     t = threading.Thread(
         target=_file_sender_worker,
-        args=(sock, filepath, partner_name),
+        args=(sock, valid_path, partner_name),
         daemon=True,
     )
     t.start()
     return True
+
+
+def _resolve_unique_dest_path(base_dir: str, safe_name: str) -> str:
+    """Finds a non-conflicting `<stem>_<k><ext>` path when the target path cannot be replaced."""
+    stem, ext = os.path.splitext(safe_name)
+    counter = 1
+    while True:
+        candidate = os.path.join(base_dir, f"{stem}_{counter}{ext}")
+        if not os.path.exists(candidate):
+            return candidate
+        counter += 1
 
 
 def receive_file_payload(
@@ -300,15 +437,19 @@ def receive_file_payload(
 ) -> bool:
     """
     Called by TCP Receiver Thread right after reading the 'FILE|<filename>|<size>|' header.
-    Reads exact `file_size` bytes into `downloads/<filename>`.
-    Deletes the incomplete file if the sender disconnects mid-transfer.
+    Streams exact `file_size` bytes into a temporary `.part` file, then atomically moves it
+    to `downloads/<safe_name>`. Deletes `.part` if the sender disconnects mid-transfer.
     """
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-    safe_name = os.path.basename(filename) or "received_file.bin"
+    safe_name = _sanitize_filename(filename)
     dest_path = os.path.join(DOWNLOAD_DIR, safe_name)
+    temp_path = os.path.join(
+        DOWNLOAD_DIR, f".{safe_name}.{threading.get_ident()}_{time.time_ns()}.part"
+    )
+    size_label = _format_size(file_size)
 
     print_system_notice(
-        f"Receiving file '{safe_name}' ({file_size} bytes) from {sender_name}..."
+        f"Receiving file '{safe_name}' ({size_label}) from {sender_name}..."
     )
 
     received_bytes = 0
@@ -316,8 +457,10 @@ def receive_file_payload(
     transfer_ok = False
 
     try:
-        with open(dest_path, "wb") as f:
+        with open(temp_path, "wb") as f:
             while received_bytes < file_size:
+                if not state.running:
+                    raise ConnectionError("Transfer interrupted by shutdown")
                 to_read = min(CHUNK_SIZE, file_size - received_bytes)
                 chunk = sock.recv(to_read)
                 if not chunk:
@@ -331,9 +474,20 @@ def receive_file_payload(
                         last_milestone = (percent // 20) * 20
                         print_system_notice(f"Receiving '{safe_name}': {last_milestone}%")
 
+        final_path = dest_path
+        try:
+            os.replace(temp_path, final_path)
+        except OSError:
+            final_path = _resolve_unique_dest_path(DOWNLOAD_DIR, safe_name)
+            os.replace(temp_path, final_path)
+
         transfer_ok = True
+        with state.state_lock:
+            state.chat_history.setdefault(sender_name, []).append(
+                f"[*] Received file '{safe_name}' ({size_label}) -> {final_path}"
+            )
         print_system_notice(
-            f"Received '{safe_name}' (100%) -> saved to {dest_path}"
+            f"Received '{safe_name}' (100%) -> saved to {final_path}"
         )
         return True
 
@@ -346,9 +500,9 @@ def receive_file_payload(
 
     finally:
         # Must run AFTER `with open(...)` closes the handle (required on Windows)
-        if not transfer_ok and os.path.exists(dest_path):
+        if not transfer_ok and os.path.exists(temp_path):
             try:
-                os.remove(dest_path)
+                os.remove(temp_path)
             except OSError:
                 pass
 
@@ -651,30 +805,37 @@ if __name__ == "__main__":
     test_port = server_sock.getsockname()[1]
 
     def mock_minh_receiver():
-        conn, _ = server_sock.accept()
-        with conn:
-            # Read header up to the 3rd '|' character: FILE|<name>|<size>|
-            header_bytes = bytearray()
-            pipes = 0
-            while pipes < 3:
-                ch = conn.recv(1)
-                if not ch:
-                    return
-                header_bytes.extend(ch)
-                if ch == b"|":
-                    pipes += 1
+        while state.running:
+            try:
+                conn, _ = server_sock.accept()
+            except OSError:
+                break
 
-            parts = header_bytes.decode("utf-8").split("|")
-            # parts = ["FILE", filename, size_str, ""]
-            receive_file_payload(conn, parts[1], int(parts[2]), sender_name="Khoa")
+            def _handle_conn(c: socket.socket) -> None:
+                with c:
+                    header_bytes = bytearray()
+                    pipes = 0
+                    while pipes < 3:
+                        ch = c.recv(1)
+                        if not ch:
+                            return
+                        header_bytes.extend(ch)
+                        if ch == b"|":
+                            pipes += 1
+                    parts = header_bytes.decode("utf-8").split("|")
+                    receive_file_payload(c, parts[1], int(parts[2]), sender_name="Khoa")
+
+            threading.Thread(target=_handle_conn, args=(conn,), daemon=True).start()
 
     threading.Thread(target=mock_minh_receiver, daemon=True).start()
-
-    client_sock = socket.create_connection(("127.0.0.1", test_port))
     open_chat_view("Minh")
 
-    # Trigger file send in background while Huy sends unread messages
-    start_file_send_thread(client_sock, sample_file, partner_name="Minh")
+    # Trigger file send on a dedicated connection while Huy sends unread messages
+    start_file_transfer(
+        sample_file,
+        partner_name="Minh",
+        open_conn_fn=lambda: socket.create_connection(("127.0.0.1", test_port)),
+    )
     time.sleep(0.1)
     handle_incoming_message("Huy", "Alo tui gui tin nhan luc dang truyen file ne!")
 
@@ -691,7 +852,11 @@ if __name__ == "__main__":
             open_chat_view(cmd_text.split(maxsplit=1)[1])
         elif cmd_text.startswith("/send "):
             path = cmd_text.split(maxsplit=1)[1]
-            start_file_send_thread(client_sock, path, partner_name="Minh")
+            start_file_transfer(
+                path,
+                partner_name="Minh",
+                open_conn_fn=lambda: socket.create_connection(("127.0.0.1", test_port)),
+            )
         elif cmd_text == "/leave":
             with state.state_lock:
                 state.current_partner = None
@@ -705,7 +870,6 @@ if __name__ == "__main__":
     run_console_loop(demo_handler)
 
     # Clean up temporary test resources
-    client_sock.close()
     server_sock.close()
     if os.path.exists(sample_file):
         os.remove(sample_file)
