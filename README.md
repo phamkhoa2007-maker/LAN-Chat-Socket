@@ -5,7 +5,7 @@ A decentralized, command-line Peer-to-Peer (P2P) instant messaging and file-shar
 ## 1. Overview & Key Features
 
 * **Automatic Peer Discovery & Online Status (UDP):**
-  * Broadcasts a presence datagram (`HELLO|<username>|<tcp_port>|<status>`) every **3 seconds** on UDP port `9999`.
+  * Broadcasts a presence datagram (`HELLO|<username>|<tcp_port>|<status>`) every **3 seconds** on UDP port `9999` across all active local IPv4 adapters (plus loopback `127.255.255.255`) so 2+ computers on Wi-Fi discover each other automatically even when virtual adapters (Radmin VPN, WSL2, VMware) are present.
   * Maintains a live list of online peers (`username`, IP address, TCP port, status) and automatically removes peers silent for more than **10 seconds** (timeout).
   * Supports `online` and `away` statuses with real-time console notifications when peers join, change status, or go offline.
 
@@ -166,16 +166,15 @@ Follow this checklist to verify all functional and error-handling requirements:
 
 ### Problem 1: Peers Cannot See Each Other Due to Virtual Network Adapters
 
-**Cause:** The default broadcast address `255.255.255.255` (*Limited Broadcast*) does not specify a network interface. If your computer has virtual adapters installed (**Radmin VPN, Docker, WSL2, VMware, VirtualBox, or Hyper-V**), the OS routing table may route `255.255.255.255` into a virtual adapter instead of your physical Wi-Fi card.
+**Cause:** By default, an unbound broadcast to `255.255.255.255` may be routed into a virtual adapter (**Radmin VPN, Docker, WSL2, VMware, VirtualBox, or Hyper-V**) instead of your physical Wi-Fi card. `udp_discovery.py` now automatically sends `255.255.255.255` from every active local IPv4 adapter; if a specific firewall or router still blocks limited broadcast, specify your Wi-Fi subnet's directed broadcast address:
 
 **Solution:**
 
-1. Temporarily disable active VPN clients (such as Radmin VPN or Cloudflare WARP).
-2. Find your Wi-Fi IPv4 address and Subnet Mask:
+1. Find your Wi-Fi IPv4 address and Subnet Mask:
    * **Windows:** Run `ipconfig` and look under **Wireless LAN adapter Wi-Fi**.
    * **Linux/macOS:** Run `ip a` or `ifconfig`.
-3. Calculate your subnet's **Directed Broadcast** address (for a `/24` network like `192.168.1.99` with mask `255.255.255.0`, replace the last octet with `255` → `192.168.1.255`).
-4. Launch the application on **all machines** with `--bcast`:
+2. Calculate your subnet's **Directed Broadcast** address (for a `/24` network like `192.168.1.99` with mask `255.255.255.0`, replace the last octet with `255` → `192.168.1.255`).
+3. Launch the application on **all machines** with `--bcast`:
    ```bash
    python lanchat.py --name khang --port 5002 --bcast 192.168.1.255
    ```
