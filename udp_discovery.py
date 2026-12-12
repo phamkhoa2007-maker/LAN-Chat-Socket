@@ -91,6 +91,7 @@ class UDPDiscovery:
         timeout: float = 10.0,
         on_notify: Optional[Callable[[str], None]] = None,
         on_endpoint_change: Optional[Callable[[str], None]] = None,
+        on_peer_offline: Optional[Callable[[str], None]] = None,
     ) -> None:
         self._udp_port = validate_port(udp_port)
         self._broadcast_ip = validate_broadcast_ip(broadcast_ip)
@@ -98,6 +99,7 @@ class UDPDiscovery:
         self._timeout = timeout
         self._on_notify = on_notify
         self._on_endpoint_change = on_endpoint_change
+        self._on_peer_offline = on_peer_offline
 
         self._local_ips = get_local_ips()
         self._warned_collisions: set[tuple[str, int]] = set()
@@ -305,6 +307,8 @@ class UDPDiscovery:
         removed_peers = state.remove_timed_out_peers(self._timeout)
         for peer_username in removed_peers:
             self._notify(f"[*] {peer_username} is offline")
+            if self._on_peer_offline is not None:
+                self._on_peer_offline(peer_username)
 
 
 _default_discovery: Optional[UDPDiscovery] = None
@@ -317,6 +321,7 @@ def start_listener(
     timeout: float = 10.0,
     on_notify: Optional[Callable[[str], None]] = None,
     on_endpoint_change: Optional[Callable[[str], None]] = None,
+    on_peer_offline: Optional[Callable[[str], None]] = None,
 ) -> threading.Thread:
     global _default_discovery
     if _default_discovery is None:
@@ -327,6 +332,7 @@ def start_listener(
             timeout=timeout,
             on_notify=on_notify,
             on_endpoint_change=on_endpoint_change,
+            on_peer_offline=on_peer_offline,
         )
     return _default_discovery.start_listener()
 
@@ -429,6 +435,7 @@ def main() -> None:
                 else:
                     with state.state_lock:
                         state.my_status = parts[1].lower()
+                    broadcast_now()
                     with state.screen_lock:
                         print(f"[*] Status changed to: {state.my_status}")
             elif cmd == "/quit":

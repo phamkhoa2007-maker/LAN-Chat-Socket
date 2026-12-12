@@ -1,3 +1,4 @@
+import codecs
 import os
 import re
 import shutil
@@ -264,6 +265,44 @@ def open_chat_view(partner: str) -> None:
     safe_print("\n".join(lines))
 
 
+def show_offline_unread_messages(peer_name: str) -> bool:
+    """
+    If an offline peer left unread messages, prints and clears them without
+    opening an active chat session. Returns True if unread messages were shown.
+    """
+    target_lower = peer_name.strip().lower()
+    if not target_lower:
+        return False
+
+    matched_key = None
+    unread_count = 0
+    saved_lines: list[str] = []
+
+    with state.state_lock:
+        for name, count in state.unread_counts.items():
+            if name.lower() == target_lower and count > 0:
+                matched_key = name
+                unread_count = count
+                break
+        if matched_key is not None:
+            state.unread_counts[matched_key] = 0
+            history = state.chat_history.get(matched_key, [])
+            saved_lines = list(history[-unread_count:])
+
+    if matched_key is None or not saved_lines:
+        return False
+
+    lines = [
+        f"[!] User '{matched_key}' is offline (cannot open active chat). "
+        f"Showing {len(saved_lines)} saved unread message(s):",
+        "-" * 54,
+        *saved_lines,
+        "-" * 54,
+    ]
+    safe_print("\n".join(lines))
+    return True
+
+
 # ==========================================
 # 3. TCP FILE TRANSFER (SEND & RECEIVE)
 # ==========================================
@@ -347,9 +386,10 @@ def _file_transfer_worker(
         except OSError:
             pass
     except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-        print_system_notice(
-            f"File transfer failed for '{safe_name}' ({exc})", "ERROR"
-        )
+        if state.running:
+            print_system_notice(
+                f"File transfer failed for '{safe_name}' ({exc})", "ERROR"
+            )
     finally:
         if sock is not None:
             if close_conn_fn is not None:
@@ -392,9 +432,10 @@ def _file_sender_worker(sock: socket.socket, filepath: str, partner_name: str) -
     try:
         _stream_file_over_socket(sock, filepath, partner_name)
     except (BrokenPipeError, ConnectionResetError, OSError) as e:
-        print_system_notice(
-            f"File transfer failed for '{safe_name}' (connection lost: {e})", "ERROR"
-        )
+        if state.running:
+            print_system_notice(
+                f"File transfer failed for '{safe_name}' (connection lost: {e})", "ERROR"
+            )
 
 
 def start_file_send_thread(
@@ -492,10 +533,11 @@ def receive_file_payload(
         return True
 
     except Exception as e:
-        print_system_notice(
-            f"File receive aborted for '{safe_name}' ({e}). Cleaning up incomplete file.",
-            "ERROR",
-        )
+        if state.running:
+            print_system_notice(
+                f"File receive aborted for '{safe_name}' ({e}). Cleaning up incomplete file.",
+                "ERROR",
+            )
         return False
 
     finally:
@@ -664,25 +706,32 @@ def _read_line_windows(prompt_text: str) -> str:
 
 
 def _read_line_posix(prompt_text: str) -> str:
-    """Reads a line on POSIX terminals using cbreak mode and ANSI cursor control."""
+    """Reads a line on POSIX terminals using cbreak mode, raw fd reads, and ANSI cursor control."""
     csi_map = {
-        "A": "up",
-        "B": "down",
-        "C": "right",
-        "D": "left",
-        "H": "home",
-        "F": "end",
+        b"A": "up",
+        b"B": "down",
+        b"C": "right",
+        b"D": "left",
+        b"H": "home",
+        b"F": "end",
     }
     tilde_map = {
-        "1": "home",
-        "3": "delete",
-        "4": "end",
-        "7": "home",
-        "8": "end",
+        b"1": "home",
+        b"3": "delete",
+        b"4": "end",
+        b"7": "home",
+        b"8": "end",
     }
 
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
+    decoder = codecs.getincrementaldecoder(sys.stdin.encoding or "utf-8")("replace")
+
+    def _read_byte(timeout: float) -> Optional[bytes]:
+        ready, _, _ = select.select([fd], [], [], timeout)
+        if not ready:
+            return None
+        return os.read(fd, 1)
 
     with state.screen_lock:
         _begin_input_line_locked(prompt_text)
@@ -690,56 +739,52 @@ def _read_line_posix(prompt_text: str) -> str:
     try:
         tty.setcbreak(fd)
         while state.running:
-            ready, _, _ = select.select([sys.stdin], [], [], 0.05)
-            if not ready:
+            raw_byte = _read_byte(0.05)
+            if raw_byte is None:
                 continue
-
-            ch = sys.stdin.read(1)
-            if not ch:
+            if not raw_byte:
                 raise EOFError
-            if ch == "\x03":
+            if raw_byte == b"\x03":
                 raise KeyboardInterrupt
-            if ch == "\x04":
+            if raw_byte == b"\x04":
                 raise EOFError
 
-            if ch in ("\r", "\n"):
+            if raw_byte in (b"\r", b"\n"):
                 with state.screen_lock:
                     return _apply_edit_action_locked("enter") or ""
 
-            if ch in ("\x7f", "\x08"):
+            if raw_byte in (b"\x7f", b"\x08"):
                 with state.screen_lock:
                     _apply_edit_action_locked("backspace")
                 continue
 
-            if ch == "\x1b":
-                ready2, _, _ = select.select([sys.stdin], [], [], 0.05)
-                if not ready2:
+            if raw_byte == b"\x1b":
+                seq1 = _read_byte(0.05)
+                if not seq1:
                     continue
-                seq1 = sys.stdin.read(1)
-                if seq1 == "[":
-                    ready3, _, _ = select.select([sys.stdin], [], [], 0.05)
-                    if not ready3:
+                if seq1 == b"[":
+                    code = _read_byte(0.05)
+                    if not code:
                         continue
-                    code = sys.stdin.read(1)
                     if code in csi_map:
                         with state.screen_lock:
                             _apply_edit_action_locked(csi_map[code])
                     elif code in tilde_map:
-                        ready4, _, _ = select.select([sys.stdin], [], [], 0.05)
-                        if ready4 and sys.stdin.read(1) == "~":
+                        if _read_byte(0.05) == b"~":
                             with state.screen_lock:
                                 _apply_edit_action_locked(tilde_map[code])
-                elif seq1 == "O":
-                    ready3, _, _ = select.select([sys.stdin], [], [], 0.05)
-                    if ready3:
-                        code = sys.stdin.read(1)
-                        if code in ("H", "F"):
-                            with state.screen_lock:
-                                _apply_edit_action_locked(csi_map[code])
+                elif seq1 == b"O":
+                    code = _read_byte(0.05)
+                    if code in (b"H", b"F"):
+                        with state.screen_lock:
+                            _apply_edit_action_locked(csi_map[code])
                 continue
 
-            with state.screen_lock:
-                _apply_edit_action_locked("char", ch)
+            decoded = decoder.decode(raw_byte, final=False)
+            if decoded:
+                with state.screen_lock:
+                    for ch in decoded:
+                        _apply_edit_action_locked("char", ch)
 
         raise EOFError
     except BaseException:
@@ -783,94 +828,3 @@ def run_console_loop(command_handler) -> None:
     finally:
         with state.screen_lock:
             _abort_input_line_locked()
-
-
-# ==========================================
-# 5. STANDALONE END-TO-END TEST FOR MEMBER B
-# ==========================================
-if __name__ == "__main__":
-    state.my_name = "Khoa"
-    state.update_peer("Minh", "127.0.0.1", 5002, "online")
-    state.update_peer("Huy", "127.0.0.1", 5003, "online")
-
-    # Create a temporary ~150 KB sample file to test chunking and % progress
-    sample_file = "sample_test_report.txt"
-    with open(sample_file, "wb") as f:
-        f.write(b"LAN Chat & File Sharing Test Data Line\n" * 4000)
-
-    # Set up a real local TCP socket pair to simulate Minh receiving our file
-    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server_sock.bind(("127.0.0.1", 0))
-    server_sock.listen(1)
-    test_port = server_sock.getsockname()[1]
-
-    def mock_minh_receiver():
-        while state.running:
-            try:
-                conn, _ = server_sock.accept()
-            except OSError:
-                break
-
-            def _handle_conn(c: socket.socket) -> None:
-                with c:
-                    header_bytes = bytearray()
-                    pipes = 0
-                    while pipes < 3:
-                        ch = c.recv(1)
-                        if not ch:
-                            return
-                        header_bytes.extend(ch)
-                        if ch == b"|":
-                            pipes += 1
-                    parts = header_bytes.decode("utf-8").split("|")
-                    receive_file_payload(c, parts[1], int(parts[2]), sender_name="Khoa")
-
-            threading.Thread(target=_handle_conn, args=(conn,), daemon=True).start()
-
-    threading.Thread(target=mock_minh_receiver, daemon=True).start()
-    open_chat_view("Minh")
-
-    # Trigger file send on a dedicated connection while Huy sends unread messages
-    start_file_transfer(
-        sample_file,
-        partner_name="Minh",
-        open_conn_fn=lambda: socket.create_connection(("127.0.0.1", test_port)),
-    )
-    time.sleep(0.1)
-    handle_incoming_message("Huy", "Alo tui gui tin nhan luc dang truyen file ne!")
-
-    print_system_notice(
-        "Test commands: /list | /chat Huy | /chat Minh | /send sample_test_report.txt | /quit"
-    )
-
-    def demo_handler(cmd_text: str):
-        if cmd_text == "/quit":
-            state.running = False
-        elif cmd_text == "/list":
-            print_peer_table()
-        elif cmd_text.startswith("/chat "):
-            open_chat_view(cmd_text.split(maxsplit=1)[1])
-        elif cmd_text.startswith("/send "):
-            path = cmd_text.split(maxsplit=1)[1]
-            start_file_transfer(
-                path,
-                partner_name="Minh",
-                open_conn_fn=lambda: socket.create_connection(("127.0.0.1", test_port)),
-            )
-        elif cmd_text == "/leave":
-            with state.state_lock:
-                state.current_partner = None
-            print_system_notice("Returned to lobby.")
-        else:
-            if state.current_partner:
-                log_outgoing_message(state.current_partner, cmd_text)
-            else:
-                print_system_notice("Use /chat <name> first.", "WARN")
-
-    run_console_loop(demo_handler)
-
-    # Clean up temporary test resources
-    server_sock.close()
-    if os.path.exists(sample_file):
-        os.remove(sample_file)
-    print_system_notice("All Member B module tests finished.")

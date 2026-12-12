@@ -60,6 +60,9 @@ def resolve_peer_target(target: str) -> Optional[str]:
             if name.lower() == target_lower:
                 return name
 
+    if ui_and_file.show_offline_unread_messages(target_lower):
+        return None
+
     ui_and_file.print_system_notice(
         f"User '{target}' is not online. Run /list to see available users.", "WARN"
     )
@@ -227,6 +230,7 @@ def main() -> None:
             broadcast_ip=bcast_ip,
             on_notify=ui_and_file.safe_print,
             on_endpoint_change=tcp_transport.evict_peer_connection,
+            on_peer_offline=tcp_transport.handle_peer_offline,
         )
     except RuntimeError as exc:
         print(f"[!] {exc}")

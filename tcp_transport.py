@@ -56,7 +56,11 @@ def recv_exact(sock: socket.socket, num_bytes: int) -> bytes:
     return bytes(buffer)
 
 
-def _recv_field(sock: socket.socket, max_bytes: int = MAX_HEADER_FIELD_BYTES) -> Optional[str]:
+def _recv_field(
+    sock: socket.socket,
+    max_bytes: int = MAX_HEADER_FIELD_BYTES,
+    skip_leading_newlines: bool = False,
+) -> Optional[str]:
     """
     Reads 1 byte at a time until a '|' delimiter is encountered.
     Reading byte-by-byte guarantees no over-reading into subsequent binary payloads (e.g., FILE bytes).
@@ -69,6 +73,8 @@ def _recv_field(sock: socket.socket, max_bytes: int = MAX_HEADER_FIELD_BYTES) ->
             if not buffer:
                 return None
             raise ConnectionError("Connection closed mid-header.")
+        if skip_leading_newlines and not buffer and byte in (b"\r", b"\n"):
+            continue
         if byte == b"|":
             return buffer.decode("utf-8", errors="replace")
         buffer.extend(byte)
@@ -171,23 +177,29 @@ def _receiver_loop(
 
     try:
         while state.running:
-            frame_type = _recv_field(sock)
+            frame_type = _recv_field(sock, skip_leading_newlines=True)
             if frame_type is None:
                 break
 
             if frame_type == "IDENT":
                 claimed_name = _recv_field(sock)
-                if not claimed_name:
+                if claimed_name is None:
                     break
-                peer_name = claimed_name.strip().lower()
+                cleaned_name = claimed_name.strip().lower()
+                if not cleaned_name:
+                    break
+                peer_name = cleaned_name
                 with state.state_lock:
                     state.active_connections[peer_name] = sock
 
             elif frame_type == "FILE_IDENT":
                 claimed_name = _recv_field(sock)
-                if not claimed_name:
+                if claimed_name is None:
                     break
-                peer_name = claimed_name.strip().lower()
+                cleaned_name = claimed_name.strip().lower()
+                if not cleaned_name:
+                    break
+                peer_name = cleaned_name
 
             elif frame_type == "MSG":
                 length_str = _recv_field(sock)
@@ -275,6 +287,27 @@ def evict_peer_connection(peer_name: str) -> None:
         old_sock = state.active_connections.pop(peer_name, None)
     if old_sock is not None:
         close_socket(old_sock)
+
+
+def handle_peer_offline(peer_name: str) -> None:
+    """Closes any dead chat socket and exits active chat when a peer times out via UDP."""
+    with state.state_lock:
+        old_sock = state.active_connections.pop(peer_name, None)
+        was_partner = state.current_partner == peer_name
+        if was_partner:
+            state.current_partner = None
+
+    if old_sock is not None:
+        try:
+            old_sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        close_socket(old_sock)
+
+    if state.running and was_partner:
+        ui_and_file.print_system_notice(
+            f"{peer_name} went offline. Returned to lobby.", "WARN"
+        )
 
 
 def get_peer_endpoint(peer_name: str) -> Optional[tuple[str, int]]:
